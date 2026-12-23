@@ -53,7 +53,7 @@ def predict(model, data, device):
         results = [mask]
         for weight in (mask.float(), logits.softmax(-1)[..., 1].square()):
             if experiment:
-                c, r, _ = model.solve(q, weight * multiplier, n, features)
+                c, r, _ = model.solve_masked(q, weight, w, n, features)
             else:
                 c, r = weighted_circle_fit(q, weight * multiplier, n, ridge=1e-4)
             results.extend((c, r))
@@ -77,10 +77,22 @@ def evaluate(args):
     positive = data.radius_codes.numpy() >= 0
     radii = RADII[data.radius_codes].numpy().astype(float)
     variants = BASE.copy()
+    decoupling = args.c4_runs or args.swap_only
+    if decoupling:
+        if not args.table5:
+            variants.clear()
+        variants.update({"C2": "C2", "C2_swap": "C2"})
+        if args.c4_runs:
+            variants.update({"C4": "C4", "C4_shared": "C4"})
+        normals = data.normals.numpy().astype(float)
+        normals[positive] /= np.linalg.norm(normals[positive], axis=1, keepdims=True)
+        metrics = (*METRICS, "plane_ad", "normal_ad")
+    else:
+        metrics = METRICS
     if args.c2_only:
         variants["C2"] = "C2"
-    elif not args.base_only:
-        variants.update({k: k for k in EXPERIMENTS if k not in GEOMETRY_MODELS})
+    elif not decoupling and not args.base_only:
+        variants.update({k: k for k in EXPERIMENTS if k not in GEOMETRY_MODELS and k != "C4"})
         if args.geometry_runs:
             variants.update({k: k for k in GEOMETRY_MODELS})
     rows, manifest, samples, diagnostics = [], [], [], []
@@ -91,12 +103,18 @@ def evaluate(args):
             if variant in ("V5", "Full"):
                 root = args.previous
                 folder = "full" if variant == "Full" else "center_only"
-            elif variant in GEOMETRY_MODELS:
+            elif variant in ("C4", "C4_shared"):
+                root = args.c4_runs
+            elif variant == "C2_swap" or variant in GEOMETRY_MODELS:
                 root = args.geometry_runs
             elif variant in BASE:
                 root = args.controls
             path = root / f"{folder}_seed{seed}" / "last_model.pth"
             model = checkpoint(path, name, seed, meta, device)
+            if variant in ("C2_swap", "C4_shared"):
+                swapped = MODELS["C4" if variant == "C2_swap" else "C2"]()
+                swapped.load_state_dict(model.state_dict())
+                model = swapped.to(device).eval()
             pred[variant] = predict(model, data, device)
             manifest.append(dict(variant=variant, seed=seed, parameters=sum(x.numel() for x in model.parameters()),
                                  sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
@@ -131,6 +149,12 @@ def evaluate(args):
                                      valid=int((success[variant] & chosen).sum()), common=int(scored.sum()),
                                      ad_c=np.linalg.norm(c[scored]-centers[scored], axis=1).mean(),
                                      ad_r=np.abs(error).mean(), mse_r=np.square(error).mean(), bias_r=error.mean()))
+                    if decoupling:
+                        delta = c[scored] - centers[scored]
+                        height = np.sum(delta * normals[scored], axis=1)
+                        planar = delta - height[:, None] * normals[scored]
+                        rows[-1].update(plane_ad=np.linalg.norm(planar, axis=1).mean(),
+                                        normal_ad=np.abs(height).mean())
         print("Evaluated seed", seed, "common hard fits", common.sum(), flush=True)
     args.out.mkdir(exist_ok=True, parents=True)
     save(args.out / "per_seed.csv", rows)
@@ -142,7 +166,7 @@ def evaluate(args):
     for key in dict.fromkeys((r["protocol"], r["scope"], r["variant"]) for r in rows):
         group = [r for r in rows if (r["protocol"], r["scope"], r["variant"]) == key]
         row = dict(zip(("protocol", "scope", "variant"), key))
-        for metric in METRICS:
+        for metric in metrics:
             values = [r[metric] for r in group]
             row[metric] = np.mean(values)
             row[metric+"_sd"] = np.std(values, ddof=1)
@@ -161,7 +185,13 @@ if __name__ == "__main__":
     selection.add_argument("--base-only", action="store_true")
     selection.add_argument("--geometry-runs", type=Path, help="include C1, C2 and C3 from this directory")
     selection.add_argument("--c2-only", type=Path, help="add only C2 to the six paper controls")
+    selection.add_argument("--c4-runs", type=Path, help="compare C2, inference-only swap and trained C4")
+    selection.add_argument("--swap-only", action="store_true", help="evaluate C2 with and without solver swap")
+    parser.add_argument("--table5", action="store_true", help="include six paper controls in C4 comparison")
+    parser.add_argument("--c2-runs", type=Path, default=ROOT / "log/fit_c123")
     args = parser.parse_args()
+    if args.c4_runs or args.swap_only:
+        args.geometry_runs = args.c2_runs
     if args.c2_only:
         args.geometry_runs = args.c2_only
     evaluate(args)

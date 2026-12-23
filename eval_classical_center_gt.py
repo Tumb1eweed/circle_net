@@ -31,10 +31,10 @@ NATIVE_CALIBRATION_GROUP = 8
 def load_model(path, device):
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     config = checkpoint["config"]
-    if (config["groups"] != BALANCED_GROUPS or config["model_type"] not in ("point_attention", "C2")
+    if (config["groups"] != BALANCED_GROUPS or config["model_type"] not in ("point_attention", "C2", "C4")
             or not config.get("center_supervision") or checkpoint["epoch"] != 59):
         raise ValueError(f"Expected a center-supervised, balanced epoch-60 checkpoint: {path}")
-    builder = CircleNetPointAttention if config["model_type"] == "point_attention" else EXPERIMENTS["C2"]
+    builder = CircleNetPointAttention if config["model_type"] == "point_attention" else EXPERIMENTS[config["model_type"]]
     model = builder().to(device)
     model.load_state_dict(checkpoint["model"])
     model.eval()
@@ -58,7 +58,8 @@ def extract_cases(model, dataset, query, context, centers, batch_size, device):
         mask = probability >= 0.5
         confidence = probability.square() * (0.05 + 0.95 * weights.sigmoid())
         if isinstance(model, CircleNetExperiment):
-            hard_center, hard_radius, _ = model.solve(q, confidence * mask, normal, features)
+            hard_center, hard_radius, _ = model.solve_masked(
+                q, probability.square() * mask, weights, normal, features)
         else:
             hard_center, hard_radius = weighted_circle_fit(q, confidence * mask, normal, ridge=1e-4)
         xyz, masks = q.cpu().numpy(), mask.cpu().numpy()

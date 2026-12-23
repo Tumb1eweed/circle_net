@@ -43,6 +43,19 @@ class ExperimentTests(unittest.TestCase):
                         self.assertGreater(grads.abs().sum().item(), 0)
 
     @torch.no_grad()
+    def test_boundary_center_independence(self):
+        model = EXPERIMENTS["C4"]().eval()
+        logits, w, n, z = model(self.query, self.context, return_features=True)
+        mask = logits.softmax(-1)[..., 1].square()
+        expected, _ = weighted_circle_fit(self.query, mask, n, ridge=1e-4)
+        c, r, _ = model.fit(self.query, logits, w, n, features=z)
+        other, changed, _ = model.fit(self.query, logits, 100 * self.query[..., 0] - 5,
+                                      n, features=z)
+        torch.testing.assert_close(c, expected, rtol=0, atol=0)
+        torch.testing.assert_close(c, other, rtol=0, atol=0)
+        self.assertFalse(torch.allclose(r, changed))
+
+    @torch.no_grad()
     def test_fixed_center(self):
         model = EXPERIMENTS['C2']().eval()
         _, w, n, z = model(self.query, self.context, return_features=True)
@@ -62,7 +75,7 @@ class ExperimentTests(unittest.TestCase):
                     torch.testing.assert_close(a, b)
                 mask = torch.zeros_like(w)
                 mask[:, :20] = 1
-                c, r, weights = model.solve(self.query, mask, n, z)
+                c, r, weights = model.solve_masked(self.query, mask, torch.full_like(mask, 100), n, z)
                 self.assertEqual(weights[:, 20:].count_nonzero(), 0)
                 self.assertTrue((weights[:, :20] > 0).all())
                 if variant in ('B', 'D'):

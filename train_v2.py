@@ -186,8 +186,9 @@ def evaluate(model, loader, positive_weight, device, center_weight=0.5):
                 confidence = torch.ones_like(confidence)
             hard_weights = (confidence * predicted)[positive]
             if features is not None:
-                _, hard_radius, _ = model.solve(
-                    query[positive], hard_weights, normal[positive], features[positive])
+                _, hard_radius, _ = model.solve_masked(
+                    query[positive], (probability.square() * predicted)[positive],
+                    weight_logits[positive], normal[positive], features[positive])
             else:
                 _, hard_radius = weighted_circle_fit(
                     query[positive], hard_weights, normal[positive], ridge=1e-4)
@@ -235,10 +236,10 @@ def main():
                         help="author data ZIP; enables supervision of the fitted center using data_l3")
     parser.add_argument("--center-loss-weight", type=float, default=0.5)
     args = parser.parse_args()
-    if args.model == DEFAULT_MODEL and args.center_archive is None:
+    if args.model in (DEFAULT_MODEL, "C4") and args.center_archive is None:
         args.center_archive = default_center_archive()
         if args.center_archive is None and args.center_loss_weight:
-            parser.error("C2 center supervision needs data/circle_data/datacreat3.zip, CENTER_ARCHIVE "
+            parser.error(f"{args.model} center supervision needs data/circle_data/datacreat3.zip, CENTER_ARCHIVE "
                          "or --center-archive. Use --center-loss-weight 0 for an unsupervised center.")
     if args.out_dir is None:
         args.out_dir = ROOT / "log" / args.model

@@ -55,6 +55,9 @@ class CircleNetExperiment(CircleNetPointAttention):
         mask = logits.softmax(-1)[..., 1].square()
         if teacher_mask is not None and teacher_ratio > 0:
             mask = (1 - teacher_ratio) * mask + teacher_ratio * teacher_mask.float()
+        return self.solve_masked(query, mask, weight_logits, normal, features)
+
+    def solve_masked(self, query, mask, weight_logits, normal, features):
         return self.solve(query, mask * (0.05 + 0.95 * weight_logits.sigmoid()), normal, features)
 
 
@@ -82,6 +85,9 @@ class GeometryExperiment(CircleNetExperiment):
 
     def solve(self, query, weights, normal, features):
         center, radius = weighted_circle_fit(query, weights, normal, ridge=1e-4)
+        return self.refine(query, weights, normal, features, center, radius)
+
+    def refine(self, query, weights, normal, features, center, radius):
         for _ in range(2):
             delta = query - center[:, None]
             height = (delta * normal[:, None]).sum(-1)
@@ -121,12 +127,23 @@ class CircleNet(GeometryExperiment):
         return logits.softmax(-1)[..., 1], center, radius, normal
 
 
+class BoundaryCenter(CircleNet):
+    """C2 with boundary-only center and learned radius weights."""
+
+    def solve_masked(self, query, mask, weight_logits, normal, features):
+        center, _ = weighted_circle_fit(query, mask, normal, ridge=1e-4)
+        weights = mask * (0.05 + 0.95 * weight_logits.sigmoid())
+        radius = self.fixed_center_radius(query, center, normal, weights)
+        return self.refine(query, weights, normal, features, center, radius)
+
+
 GEOMETRY_MODELS = {"C1": partial(GeometryExperiment, "C1"), "C2": CircleNet,
                    "C3": partial(GeometryExperiment, "C3")}
 
 
 EXPERIMENTS = {
     **GEOMETRY_MODELS,
+    "C4": BoundaryCenter,
     "B": partial(CircleNetExperiment, decouple=True),
     "C": partial(CircleNetExperiment, refine=True),
     "D": partial(CircleNetExperiment, decouple=True, gated=True),
