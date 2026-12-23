@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from model_refinement import EXPERIMENTS
+from model_refinement import EXPERIMENTS, CircleNet, GeometryExperiment
 from repro_model import weighted_circle_fit
 from train_v2 import losses_and_predictions
 
@@ -13,6 +13,16 @@ class ExperimentTests(unittest.TestCase):
         torch.manual_seed(42)
         self.query = torch.rand(2, 40, 3) * 0.1
         self.context = torch.rand(2, 150, 3) * 0.1
+
+    @torch.no_grad()
+    def test_mainline_matches_c2_checkpoint(self):
+        original = GeometryExperiment("C2").eval()
+        model = CircleNet().eval()
+        model.load_state_dict(original.state_dict())
+        logits, w, n, z = original(self.query, self.context, return_features=True)
+        c, r, _ = original.fit(self.query, logits, w, n, features=z)
+        expected = (logits.softmax(-1)[..., 1], c, r, n)
+        torch.testing.assert_close(model.predict_circle(self.query, self.context), expected)
 
     def test_mixed_batch_gradients(self):
         labels = torch.zeros(2, 40, dtype=torch.long)

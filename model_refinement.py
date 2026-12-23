@@ -108,7 +108,21 @@ class GeometryExperiment(CircleNetExperiment):
         return center, radius, refined
 
 
-GEOMETRY_MODELS = {name: partial(GeometryExperiment, name) for name in ("C1", "C2", "C3")}
+class CircleNet(GeometryExperiment):
+    """Mainline C2 model. Input patches contain at most one circle."""
+
+    def __init__(self):
+        super().__init__("C2")
+
+    def predict_circle(self, query, context):
+        """Return boundary probabilities, fitted center, refined radius and normal."""
+        logits, weights, normal, features = self(query, context, return_features=True)
+        center, radius, _ = self.fit(query, logits, weights, normal, features=features)
+        return logits.softmax(-1)[..., 1], center, radius, normal
+
+
+GEOMETRY_MODELS = {"C1": partial(GeometryExperiment, "C1"), "C2": CircleNet,
+                   "C3": partial(GeometryExperiment, "C3")}
 
 
 EXPERIMENTS = {

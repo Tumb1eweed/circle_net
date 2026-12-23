@@ -10,7 +10,9 @@ from torch.utils.data import DataLoader
 from model_v2 import CircleNetV2
 from model_direct import CircleNetDirect
 from model_point_attention import CircleNetPointAttention
-from train_v2 import CirclePatchesV2, RADII, evaluate, losses_and_predictions, move_batch
+from model_refinement import EXPERIMENTS
+from train_v2 import (DEFAULT_MODEL, CirclePatchesV2, RADII, ROOT, default_center_archive,
+                      evaluate, losses_and_predictions, move_batch)
 
 
 @torch.no_grad()
@@ -21,7 +23,7 @@ def evaluate_by_radius(model, loader, positive_weight, device):
                "covered": 0} for _ in range(len(RADII))]
     for raw_batch in loader:
         batch = move_batch(raw_batch, device)
-        _, _, labels, radius_codes, _ = batch
+        _, _, labels, radius_codes, _ = batch[:5]
         _, (probability, _, _, _, radius) = losses_and_predictions(
             model, batch, positive_weight)
         predicted = probability >= 0.5
@@ -54,28 +56,38 @@ def evaluate_by_radius(model, loader, positive_weight, device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path,
-                        default=Path(__file__).resolve().parent / "log/point_attention/last_model.pth")
+                        default=None, help="defaults to log/C2, then the seed 42 C2 run")
     parser.add_argument("--split", choices=("val", "test"), default="test")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--by-radius", action="store_true")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--center-archive", type=Path)
     args = parser.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.checkpoint is None:
+        args.checkpoint = ROOT / "log" / DEFAULT_MODEL / "last_model.pth"
+        if not args.checkpoint.is_file():
+            args.checkpoint = ROOT / "log/fit_c123/C2_seed42/last_model.pth"
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model_type = checkpoint["config"].get("model_type", "fit")
     model_classes = {"fit": CircleNetV2, "direct": CircleNetDirect,
-                     "point_attention": CircleNetPointAttention}
+                     "point_attention": CircleNetPointAttention, **EXPERIMENTS}
     model = model_classes[model_type]().to(device)
     model.load_state_dict(checkpoint["model"])
     groups = checkpoint["config"]["groups"]
-    dataset = CirclePatchesV2(args.split, groups=groups)
+    center_archive = args.center_archive or default_center_archive()
+    recorded = checkpoint["config"]["args"].get("center_archive")
+    if not center_archive and recorded and Path(recorded).is_file():
+        center_archive = recorded
+    dataset = CirclePatchesV2(args.split, groups=groups, center_archive=center_archive)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False)
     result = {"checkpoint": str(args.checkpoint.resolve()),
               "epoch": checkpoint["epoch"] + 1,
               "split": args.split,
               "scan_groups": groups[args.split],
               "patches": len(dataset),
-              "metrics": evaluate(model, loader, checkpoint["config"]["positive_weight"], device)}
+              "metrics": evaluate(model, loader, checkpoint["config"]["positive_weight"], device,
+                                  checkpoint["config"]["args"].get("center_loss_weight", 0.5))}
     if args.by_radius:
         result["by_radius"] = evaluate_by_radius(
             model, loader, checkpoint["config"]["positive_weight"], device)

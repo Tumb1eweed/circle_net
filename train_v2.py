@@ -3,6 +3,7 @@
 import argparse
 import json
 import random
+import os
 from pathlib import Path
 
 import h5py
@@ -19,6 +20,14 @@ from model_direct import CircleNetDirect
 from model_point_attention import CircleNetPointAttention
 from repro_model import weighted_circle_fit
 from train_repro import RADII, ROOT
+
+
+DEFAULT_MODEL = "C2"
+
+
+def default_center_archive():
+    archive = Path(os.environ.get("CENTER_ARCHIVE", ROOT / "data/circle_data/datacreat3.zip"))
+    return archive if archive.is_file() or "CENTER_ARCHIVE" in os.environ else None
 
 
 GROUPS = {"train": (0, 1, 3, 4, 6, 7, 9, 10), "val": (2, 5), "test": (8, 11)}
@@ -59,7 +68,7 @@ class CirclePatchesV2(Dataset):
         return sample if self.centers is None else (*sample, self.centers[index])
 
 
-def losses_and_predictions(model, batch, positive_weight, teacher_ratio=0.0, center_weight=0.5):
+def losses_and_predictions(model, batch, positive_weight, teacher_ratio=0.0, center_weight=0.5, *, return_features=False):
     query, context, labels, radius_codes, normal_gt = batch[:5]
     center_gt = batch[5] if len(batch) == 6 else None
     if isinstance(model, CircleNetDirect):
@@ -115,7 +124,10 @@ def losses_and_predictions(model, batch, positive_weight, teacher_ratio=0.0, cen
     parts = {"loss": total_loss, "class_loss": class_loss, "radius_loss": radius_loss,
              "normal_loss": normal_loss, "residual_loss": residual_loss,
              "center_loss": center_loss}
-    return parts, (probability, weight_logits, normal, center, radius)
+    outputs = (probability, weight_logits, normal, center, radius)
+    if return_features:
+        return parts, outputs, fit_features if isinstance(model, CircleNetExperiment) else None
+    return parts, outputs
 
 
 def move_batch(batch, device):
@@ -151,8 +163,8 @@ def evaluate(model, loader, positive_weight, device, center_weight=0.5):
     for raw_batch in loader:
         batch = move_batch(raw_batch, device)
         query, _, labels, radius_codes, normal_gt = batch[:5]
-        losses, (probability, weight_logits, normal, center, radius) = losses_and_predictions(
-            model, batch, positive_weight, center_weight=center_weight)
+        losses, (probability, weight_logits, normal, center, radius), features = losses_and_predictions(
+            model, batch, positive_weight, center_weight=center_weight, return_features=True)
         for name, value in losses.items():
             sums[name] += value.item() * len(query)
         total += len(query)
@@ -172,8 +184,13 @@ def evaluate(model, loader, positive_weight, device, center_weight=0.5):
                 confidence = confidence * (0.05 + 0.95 * weight_logits.sigmoid())
             else:
                 confidence = torch.ones_like(confidence)
-            _, hard_radius = weighted_circle_fit(
-                query[positive], (confidence * predicted)[positive], normal[positive], ridge=1e-4)
+            hard_weights = (confidence * predicted)[positive]
+            if features is not None:
+                _, hard_radius, _ = model.solve(
+                    query[positive], hard_weights, normal[positive], features[positive])
+            else:
+                _, hard_radius = weighted_circle_fit(
+                    query[positive], hard_weights, normal[positive], ridge=1e-4)
             valid = predicted[positive].sum(dim=1) >= 10
             hard_valid += valid.sum().item()
             if valid.any():
@@ -212,12 +229,17 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--split-protocol", choices=SPLIT_PROTOCOLS, default="balanced")
     parser.add_argument("--model", choices=("fit", "direct", "point_attention", *ABLATION_MODELS, *EXPERIMENTS),
-                        default="point_attention", help="model variant; point_attention is the mainline default")
+                        default=DEFAULT_MODEL, help="model variant (default: C2)")
     parser.add_argument("--out-dir", type=Path, help="output directory (default: log/<model>)")
     parser.add_argument("--center-archive", type=Path,
                         help="author data ZIP; enables supervision of the fitted center using data_l3")
     parser.add_argument("--center-loss-weight", type=float, default=0.5)
     args = parser.parse_args()
+    if args.model == DEFAULT_MODEL and args.center_archive is None:
+        args.center_archive = default_center_archive()
+        if args.center_archive is None and args.center_loss_weight:
+            parser.error("C2 center supervision needs data/circle_data/datacreat3.zip, CENTER_ARCHIVE "
+                         "or --center-archive. Use --center-loss-weight 0 for an unsupervised center.")
     if args.out_dir is None:
         args.out_dir = ROOT / "log" / args.model
     if args.center_loss_weight < 0:
