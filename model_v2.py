@@ -24,6 +24,8 @@ class CircleNetV2(nn.Module):
         predicted_mask = boundary_probability.square()
         if teacher_mask is not None and teacher_ratio > 0:
             predicted_mask = (1 - teacher_ratio) * predicted_mask + teacher_ratio * teacher_mask.float()
-        weights = predicted_mask * (0.05 + 0.95 * weight_logits.sigmoid())
+        weights = predicted_mask
+        if weight_logits is not None:
+            weights = weights * (0.05 + 0.95 * weight_logits.sigmoid())
         center, radius = weighted_circle_fit(query, weights, normal, ridge=1e-4)
         return center, radius, weights

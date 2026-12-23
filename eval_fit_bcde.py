@@ -1,0 +1,143 @@
+"""Compare V1--V5, Full and B--E on the same three plane_10mm scans."""
+import argparse
+import csv
+import hashlib
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from circle_center_gt import load_center_ground_truth
+from model_ablation import ABLATION_MODELS, CircleNetUniform
+from model_point_attention import CircleNetPointAttention
+from model_refinement import CircleNetExperiment, EXPERIMENTS
+from model_v2 import CircleNetV2
+from repro_model import weighted_circle_fit
+from train_v2 import BALANCED_GROUPS, CirclePatchesV2, RADII, ROOT
+
+MODELS = {**ABLATION_MODELS, "fit": CircleNetV2,
+          "point_attention": CircleNetPointAttention, **EXPERIMENTS}
+BASE = {"V1": "concat_uniform", "V2": "fit_uniform", "V3": "concat_fit",
+        "V4": "se_fit", "V5": "fit", "Full": "point_attention"}
+SCANS = {"0.1%": 9, "0.5%": 10, "1%": 11}
+SEEDS = (42, 43, 44)
+METRICS = ("precision", "recall", "f1", "valid", "common", "ad_c", "ad_r", "mse_r", "bias_r")
+
+
+def checkpoint(path, name, seed, meta, device):
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    cfg = state["config"]
+    settings = dict(model=name, seed=seed, center_loss_weight=0.5, epochs=60,
+                    batch_size=8, lr=3e-4, warmup_epochs=20, split_protocol="balanced")
+    if (state["epoch"] != 59 or cfg["groups"] != BALANCED_GROUPS
+            or cfg["center_supervision"]["archive_sha256"] != meta["archive_sha256"]
+            or any(cfg["args"][k] != v for k, v in settings.items())):
+        raise ValueError(f"Unexpected training protocol: {path}")
+    model = MODELS[name]()
+    model.load_state_dict(state["model"])
+    return model.to(device).eval()
+
+
+@torch.inference_mode()
+def predict(model, data, device):
+    parts = []
+    for idx in torch.arange(len(data)).split(8):
+        q, context = data.query[idx].to(device), data.context[idx].to(device)
+        experiment = isinstance(model, CircleNetExperiment)
+        if experiment:
+            logits, w, n, features = model(q, context, return_features=True)
+        else:
+            logits, w, n = model(q, context)
+        mask = logits.argmax(-1) == 1
+        multiplier = 1 if isinstance(model, CircleNetUniform) else 0.05 + 0.95 * w.sigmoid()
+        results = [mask]
+        for weight in (mask.float(), logits.softmax(-1)[..., 1].square()):
+            if experiment:
+                c, r, _ = model.solve(q, weight * multiplier, n, features)
+            else:
+                c, r = weighted_circle_fit(q, weight * multiplier, n, ridge=1e-4)
+            results.extend((c, r))
+        parts.append([x.cpu() for x in results])
+    return [torch.cat(x).numpy() for x in zip(*parts)]
+
+
+def save(path, rows):
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=tuple(rows[0]), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def evaluate(args):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    data = CirclePatchesV2("test", groups={"test": tuple(SCANS.values())})
+    centers, meta = load_center_ground_truth(data, args.center_archive, ROOT / "data/circle_data/data.hdf5")
+    ids = np.asarray(data.ids)
+    labels = data.labels.numpy() == 1
+    positive = data.radius_codes.numpy() >= 0
+    radii = RADII[data.radius_codes].numpy().astype(float)
+    variants = BASE.copy()
+    if not args.base_only:
+        variants.update({k: k for k in EXPERIMENTS})
+    rows, manifest, samples = [], [], []
+    for seed in SEEDS:
+        pred = {}
+        for variant, name in variants.items():
+            root, folder = args.runs, name
+            if variant in ("V5", "Full"):
+                root = args.previous
+                folder = "full" if variant == "Full" else "center_only"
+            elif variant in BASE:
+                root = args.controls
+            path = root / f"{folder}_seed{seed}" / "last_model.pth"
+            model = checkpoint(path, name, seed, meta, device)
+            pred[variant] = predict(model, data, device)
+            manifest.append(dict(variant=variant, seed=seed, parameters=sum(x.numel() for x in model.parameters()),
+                                 sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+        success = {k: positive & (m.sum(1) >= 10) & np.isfinite(c).all(1) & np.isfinite(r) & (r > 0)
+                   for k, (m, c, r, _, _) in pred.items()}
+        common = np.logical_and.reduce(list(success.values()))
+        for j in np.flatnonzero(positive):
+            samples.append(dict(seed=seed, patch=int(ids[j]), common=int(common[j]),
+                                **{k: int(v[j]) for k, v in success.items()}))
+        for scope, group in {"all": None, **SCANS}.items():
+            chosen = np.ones(len(ids), bool) if group is None else ids // 81 == group
+            for variant, (m, ch, rh, cs, rs) in pred.items():
+                tp = int((m[chosen] & labels[chosen]).sum())
+                n_pred, n_gt = int(m[chosen].sum()), int(labels[chosen].sum())
+                for protocol, c, r, keep in (("hard", ch, rh, common), ("soft", cs, rs, positive)):
+                    scored = chosen & keep
+                    if not scored.any() or not np.isfinite(c[scored]).all() or not (r[scored] > 0).all() or not np.isfinite(r[scored]).all():
+                        raise ValueError((seed, scope, variant, protocol))
+                    error = r[scored] - radii[scored]
+                    rows.append(dict(protocol=protocol, scope=scope, variant=variant, seed=seed,
+                                     precision=100*tp/max(n_pred, 1), recall=100*tp/n_gt, f1=200*tp/(n_pred+n_gt),
+                                     valid=int((success[variant] & chosen).sum()), common=int(scored.sum()),
+                                     ad_c=np.linalg.norm(c[scored]-centers[scored], axis=1).mean(),
+                                     ad_r=np.abs(error).mean(), mse_r=np.square(error).mean(), bias_r=error.mean()))
+        print("Evaluated seed", seed, "common hard fits", common.sum(), flush=True)
+    args.out.mkdir(exist_ok=True, parents=True)
+    save(args.out / "per_seed.csv", rows)
+    save(args.out / "validity.csv", samples)
+    save(args.out / "checkpoints.csv", manifest)
+    summary = []
+    for key in dict.fromkeys((r["protocol"], r["scope"], r["variant"]) for r in rows):
+        group = [r for r in rows if (r["protocol"], r["scope"], r["variant"]) == key]
+        row = dict(zip(("protocol", "scope", "variant"), key))
+        for metric in METRICS:
+            values = [r[metric] for r in group]
+            row[metric] = np.mean(values)
+            row[metric+"_sd"] = np.std(values, ddof=1)
+        summary.append(row)
+    save(args.out / "summary.csv", summary)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--center-archive", type=Path, required=True)
+    parser.add_argument("--previous", type=Path, default=ROOT / "log/ablation_current_20261211")
+    parser.add_argument("--controls", type=Path, default=ROOT / "log/ablation_extended_20261212_fixed")
+    parser.add_argument("--runs", type=Path, default=ROOT / "log/fit_bcde")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--base-only", action="store_true")
+    evaluate(parser.parse_args())

@@ -37,7 +37,12 @@ class CircleNetRepro(nn.Module):
         self.classifier = nn.Sequential(nn.Linear(width, 64), nn.ReLU(), nn.Linear(64, 2))
         self.weight_head = nn.Sequential(nn.Linear(width, 64), nn.ReLU(), nn.Linear(64, 1))
 
-    def forward(self, query, context, return_features=False):
+    def fuse_tokens(self, tokens):
+        batch, points, _, width = tokens.shape
+        feature = self.fusion(tokens.reshape(batch * points, 2, width)).mean(dim=1)
+        return feature.reshape(batch, points, width)
+
+    def patch_tokens(self, query, context):
         if context.shape[1] < self.global_k:
             raise ValueError("The context must contain at least global_k points")
         origin = context.mean(dim=1, keepdim=True)
@@ -54,10 +59,11 @@ class CircleNetRepro(nn.Module):
 
         local = self.local_encoder(relative[:, :, :self.local_k])
         global_feature = self.global_encoder(relative)
-        tokens = torch.stack((local, global_feature), dim=2)
-        batch, points, _, width = tokens.shape
-        feature = self.fusion(tokens.reshape(batch * points, 2, width)).mean(dim=1)
-        feature = feature.reshape(batch, points, width)
+        return torch.stack((local, global_feature), dim=2)
+
+    def forward(self, query, context, return_features=False):
+        tokens = self.patch_tokens(query, context)
+        feature = self.fuse_tokens(tokens)
         logits = self.classifier(feature)
         weight_logits = self.weight_head(feature).squeeze(-1)
         if return_features:

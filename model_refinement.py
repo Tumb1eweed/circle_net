@@ -1,0 +1,66 @@
+"""Controlled extensions of the serialized point attention network."""
+from functools import partial
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from model_point_attention import CircleNetPointAttention
+from repro_model import weighted_circle_fit
+
+
+class CircleNetExperiment(CircleNetPointAttention):
+    def __init__(self, *, decouple=False, gated=False, refine=False):
+        super().__init__()
+        self.fit_fusion = nn.Linear(384, 128) if decouple else None
+        self.gate = (nn.Sequential(nn.Linear(256, 64), nn.GELU(), nn.Linear(64, 128),
+                                   nn.Sigmoid()) if gated else None)
+        self.refiner = (nn.Sequential(nn.Linear(130, 64), nn.GELU(), nn.Linear(64, 1))
+                        if refine else None)
+
+    def forward(self, query, context, return_features=False):
+        tokens = self.backbone.patch_tokens(query, context)
+        base = self.backbone.fuse_tokens(tokens)
+        features = self.attend(query, base)
+        if self.gate is not None:
+            gate = self.gate(torch.cat((base, features), dim=-1))
+            features = base + gate * (features - base)
+        fit_features = features
+        if self.fit_fusion is not None:
+            fit_features = self.fit_fusion(torch.cat((tokens.flatten(2), features), dim=-1))
+        result = (self.backbone.classifier(features),
+                  self.backbone.weight_head(fit_features).squeeze(-1),
+                  F.normalize(self.normal_head(features.mean(dim=1)), dim=-1))
+        return (*result, fit_features) if return_features else result
+
+    def solve(self, query, weights, normal, features):
+        center, radius = weighted_circle_fit(query, weights, normal, ridge=1e-4)
+        if self.refiner is None:
+            return center, radius, weights
+        # Two differentiable updates from the original weights. Normalize the
+        # distances by the estimated radius so no nominal radius is needed.
+        for _ in range(2):
+            offsets = query - center[:, None]
+            signed = (offsets * normal[:, None]).sum(-1)
+            projected = offsets - signed[..., None] * normal[:, None]
+            radial = (projected.norm(dim=-1) - radius[:, None]).abs()
+            residuals = torch.stack((radial, signed.abs()), -1) / radius[:, None, None].clamp_min(1e-6)
+            factor = self.refiner(torch.cat((features, residuals), -1)).squeeze(-1).sigmoid()
+            refined = weights * factor
+            center, radius = weighted_circle_fit(query, refined, normal, ridge=1e-4)
+        return center, radius, refined
+
+    def fit(self, query, logits, weight_logits, normal, teacher_mask=None,
+            teacher_ratio=0.0, *, features):
+        mask = logits.softmax(-1)[..., 1].square()
+        if teacher_mask is not None and teacher_ratio > 0:
+            mask = (1 - teacher_ratio) * mask + teacher_ratio * teacher_mask.float()
+        return self.solve(query, mask * (0.05 + 0.95 * weight_logits.sigmoid()), normal, features)
+
+
+EXPERIMENTS = {
+    "B": partial(CircleNetExperiment, decouple=True),
+    "C": partial(CircleNetExperiment, refine=True),
+    "D": partial(CircleNetExperiment, decouple=True, gated=True),
+    "E": partial(CircleNetExperiment, decouple=True, gated=True, refine=True),
+}

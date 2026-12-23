@@ -71,8 +71,7 @@ class CircleNetPointAttention(CircleNetV2):
         inverse = order.argsort(dim=1)
         return torch.gather(sorted_tokens, 1, inverse[..., None].expand(-1, -1, width))
 
-    def forward(self, query, context):
-        _, _, features = self.backbone(query, context, return_features=True)
+    def attend(self, query, features):
         origin = query.mean(dim=1, keepdim=True)
         scale = (query - origin).norm(dim=-1).amax(dim=1, keepdim=True).clamp_min(1e-6)
         features = features + self.position((query - origin) / scale[..., None])
@@ -80,7 +79,11 @@ class CircleNetPointAttention(CircleNetV2):
         for index, block in enumerate(self.local_blocks):
             shift = self.window_size // 2 if index % 2 else 0
             features = self._window_attention(features, order, block, shift)
-        features = self.output_norm(self.global_block(features))
+        return self.output_norm(self.global_block(features))
+
+    def forward(self, query, context):
+        features = self.backbone.fuse_tokens(self.backbone.patch_tokens(query, context))
+        features = self.attend(query, features)
         logits = self.backbone.classifier(features)
         weight_logits = self.backbone.weight_head(features).squeeze(-1)
         normal = F.normalize(self.normal_head(features.mean(dim=1)), dim=-1)

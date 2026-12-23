@@ -1,0 +1,56 @@
+"""Smoke tests for the experimental branches, no dataset or GPU required."""
+import unittest
+
+import torch
+
+from model_refinement import EXPERIMENTS
+from repro_model import weighted_circle_fit
+from train_v2 import losses_and_predictions
+
+
+class ExperimentTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(42)
+        self.query = torch.rand(2, 40, 3) * 0.1
+        self.context = torch.rand(2, 150, 3) * 0.1
+
+    def test_mixed_batch_gradients(self):
+        labels = torch.zeros(2, 40, dtype=torch.long)
+        labels[0, :15] = 1
+        batch = (self.query, self.context, labels, torch.tensor([0, -1]),
+                 torch.tensor([[0., 1., 0.]] * 2), torch.zeros(2, 3))
+        for variant, build in EXPERIMENTS.items():
+            with self.subTest(variant=variant):
+                model = build()
+                losses, outputs = losses_and_predictions(model, batch, 4.0)
+                self.assertEqual(outputs[-1][1].item(), 0)
+                (losses['center_loss'] + losses['radius_loss']).backward()
+                for name in ('fit_fusion', 'gate', 'refiner'):
+                    module = getattr(model, name)
+                    if module is not None:
+                        grads = torch.cat([p.grad.flatten() for p in module.parameters()])
+                        self.assertTrue(torch.isfinite(grads).all())
+                        self.assertGreater(grads.abs().sum().item(), 0)
+
+    @torch.no_grad()
+    def test_mask_and_solver(self):
+        for variant, build in EXPERIMENTS.items():
+            with self.subTest(variant=variant):
+                model = build().eval()
+                logits, w, n, z = model(self.query, self.context, return_features=True)
+                for a, b in zip(model(self.query, self.context), (logits, w, n)):
+                    torch.testing.assert_close(a, b)
+                mask = torch.zeros_like(w)
+                mask[:, :20] = 1
+                c, r, weights = model.solve(self.query, mask, n, z)
+                self.assertEqual(weights[:, 20:].count_nonzero(), 0)
+                self.assertTrue((weights[:, :20] > 0).all())
+                if variant in ('B', 'D'):
+                    expected = weighted_circle_fit(self.query, mask, n, ridge=1e-4)
+                    torch.testing.assert_close((c, r), expected)
+                else:
+                    self.assertTrue((weights[:, :20] < 1).all())
+
+
+if __name__ == '__main__':
+    unittest.main()
