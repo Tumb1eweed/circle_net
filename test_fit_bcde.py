@@ -25,12 +25,22 @@ class ExperimentTests(unittest.TestCase):
                 losses, outputs = losses_and_predictions(model, batch, 4.0)
                 self.assertEqual(outputs[-1][1].item(), 0)
                 (losses['center_loss'] + losses['radius_loss']).backward()
-                for name in ('fit_fusion', 'gate', 'refiner'):
-                    module = getattr(model, name)
+                for name in ('fit_fusion', 'gate', 'refiner', 'center_refiner', 'update_gate'):
+                    module = getattr(model, name, None)
                     if module is not None:
                         grads = torch.cat([p.grad.flatten() for p in module.parameters()])
                         self.assertTrue(torch.isfinite(grads).all())
                         self.assertGreater(grads.abs().sum().item(), 0)
+
+    @torch.no_grad()
+    def test_fixed_center(self):
+        model = EXPERIMENTS['C2']().eval()
+        _, w, n, z = model(self.query, self.context, return_features=True)
+        initial, _ = weighted_circle_fit(self.query, w.sigmoid(), n, ridge=1e-4)
+        c, r, weights = model.solve(self.query, w.sigmoid(), n, z)
+        torch.testing.assert_close(c, initial, rtol=0, atol=0)
+        dist = torch.linalg.cross(self.query - c[:, None], n[:, None]).norm(dim=-1)
+        torch.testing.assert_close(r.square(), (weights * dist.square()).sum(1) / weights.sum(1))
 
     @torch.no_grad()
     def test_mask_and_solver(self):

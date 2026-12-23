@@ -1,4 +1,4 @@
-"""Compare V1--V5, Full and B--E on the same three plane_10mm scans."""
+"""Compare V1--V5, Full, B--E and optionally C1--C3 on the same three plane_10mm scans."""
 import argparse
 import csv
 import hashlib
@@ -10,7 +10,7 @@ import torch
 from circle_center_gt import load_center_ground_truth
 from model_ablation import ABLATION_MODELS, CircleNetUniform
 from model_point_attention import CircleNetPointAttention
-from model_refinement import CircleNetExperiment, EXPERIMENTS
+from model_refinement import CircleNetExperiment, EXPERIMENTS, GEOMETRY_MODELS
 from model_v2 import CircleNetV2
 from repro_model import weighted_circle_fit
 from train_v2 import BALANCED_GROUPS, CirclePatchesV2, RADII, ROOT
@@ -78,8 +78,10 @@ def evaluate(args):
     radii = RADII[data.radius_codes].numpy().astype(float)
     variants = BASE.copy()
     if not args.base_only:
-        variants.update({k: k for k in EXPERIMENTS})
-    rows, manifest, samples = [], [], []
+        variants.update({k: k for k in EXPERIMENTS if k not in GEOMETRY_MODELS})
+        if args.geometry_runs:
+            variants.update({k: k for k in GEOMETRY_MODELS})
+    rows, manifest, samples, diagnostics = [], [], [], []
     for seed in SEEDS:
         pred = {}
         for variant, name in variants.items():
@@ -87,6 +89,8 @@ def evaluate(args):
             if variant in ("V5", "Full"):
                 root = args.previous
                 folder = "full" if variant == "Full" else "center_only"
+            elif variant in GEOMETRY_MODELS:
+                root = args.geometry_runs
             elif variant in BASE:
                 root = args.controls
             path = root / f"{folder}_seed{seed}" / "last_model.pth"
@@ -105,6 +109,16 @@ def evaluate(args):
             for variant, (m, ch, rh, cs, rs) in pred.items():
                 tp = int((m[chosen] & labels[chosen]).sum())
                 n_pred, n_gt = int(m[chosen].sum()), int(labels[chosen].sum())
+                if args.geometry_runs:
+                    for subset, eligible in (("all", positive), ("shared", common), ("excluded", positive & ~common)):
+                        index = chosen & eligible
+                        if not index.any():
+                            continue
+                        err = np.abs(rs[index] - radii[index])
+                        diagnostics.append(dict(seed=seed, scope=scope, variant=variant, subset=subset,
+                                                count=len(err), ad_c=np.linalg.norm(cs[index]-centers[index], axis=1).mean(),
+                                                ad_r=err.mean(), mse_r=np.square(err).mean(), median=np.median(err),
+                                                p95=np.quantile(err, 0.95), maximum=err.max()))
                 for protocol, c, r, keep in (("hard", ch, rh, common), ("soft", cs, rs, positive)):
                     scored = chosen & keep
                     if not scored.any() or not np.isfinite(c[scored]).all() or not (r[scored] > 0).all() or not np.isfinite(r[scored]).all():
@@ -120,6 +134,8 @@ def evaluate(args):
     save(args.out / "per_seed.csv", rows)
     save(args.out / "validity.csv", samples)
     save(args.out / "checkpoints.csv", manifest)
+    if diagnostics:
+        save(args.out / "soft_diagnostics.csv", diagnostics)
     summary = []
     for key in dict.fromkeys((r["protocol"], r["scope"], r["variant"]) for r in rows):
         group = [r for r in rows if (r["protocol"], r["scope"], r["variant"]) == key]
@@ -139,5 +155,7 @@ if __name__ == "__main__":
     parser.add_argument("--controls", type=Path, default=ROOT / "log/ablation_extended_20261212_fixed")
     parser.add_argument("--runs", type=Path, default=ROOT / "log/fit_bcde")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--base-only", action="store_true")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--base-only", action="store_true")
+    selection.add_argument("--geometry-runs", type=Path, help="include C1, C2 and C3 from this directory")
     evaluate(parser.parse_args())

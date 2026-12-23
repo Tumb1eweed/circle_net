@@ -58,7 +58,61 @@ class CircleNetExperiment(CircleNetPointAttention):
         return self.solve(query, mask * (0.05 + 0.95 * weight_logits.sigmoid()), normal, features)
 
 
+class GeometryExperiment(CircleNetExperiment):
+    """C1 separates point weights, C2 fixes the center, C3 gates the two updates."""
+
+    def __init__(self, variant):
+        super().__init__(refine=True)
+        self.variant = variant
+        if variant == "C1":
+            self.center_refiner = nn.Sequential(nn.Linear(130, 64), nn.GELU(), nn.Linear(64, 1))
+        elif variant == "C3":
+            self.update_gate = nn.Sequential(nn.Linear(132, 32), nn.GELU(), nn.Linear(32, 2),
+                                             nn.Sigmoid())
+        elif variant != "C2":
+            raise ValueError(variant)
+
+    @staticmethod
+    def fixed_center_radius(query, center, normal, weights):
+        delta = query - center[:, None]
+        projected = delta - (delta * normal[:, None]).sum(-1, keepdim=True) * normal[:, None]
+        # Weighted least squares in the squared radius with the center fixed.
+        normalized = weights / weights.sum(1, keepdim=True).clamp_min(1e-8)
+        return (normalized * projected.square().sum(-1)).sum(1).clamp_min(1e-12).sqrt()
+
+    def solve(self, query, weights, normal, features):
+        center, radius = weighted_circle_fit(query, weights, normal, ridge=1e-4)
+        for _ in range(2):
+            delta = query - center[:, None]
+            height = (delta * normal[:, None]).sum(-1)
+            planar = delta - height[..., None] * normal[:, None]
+            radial = (planar.norm(dim=-1) - radius[:, None]).abs()
+            scale = radius.clamp_min(1e-6)
+            residuals = torch.stack((radial, height.abs()), -1) / scale[:, None, None]
+            inputs = torch.cat((features, residuals), dim=-1)
+            refined = weights * self.refiner(inputs).squeeze(-1).sigmoid()
+            if self.variant == "C3":
+                candidate, estimate = weighted_circle_fit(query, refined, normal, ridge=1e-4)
+                normalized = weights / weights.sum(1, keepdim=True).clamp_min(1e-8)
+                pooled = (inputs * normalized[..., None]).sum(1)
+                shifts = torch.stack(((candidate - center).norm(dim=1),
+                                      (estimate - radius).abs()), dim=1) / scale[:, None]
+                gate = self.update_gate(torch.cat((pooled, shifts), dim=1))
+                center = center + gate[:, :1] * (candidate - center)
+                radius = radius + gate[:, 1] * (estimate - radius)
+            else:
+                if self.variant == "C1":
+                    center_weights = weights * self.center_refiner(inputs).squeeze(-1).sigmoid()
+                    center, _ = weighted_circle_fit(query, center_weights, normal, ridge=1e-4)
+                radius = self.fixed_center_radius(query, center, normal, refined)
+        return center, radius, refined
+
+
+GEOMETRY_MODELS = {name: partial(GeometryExperiment, name) for name in ("C1", "C2", "C3")}
+
+
 EXPERIMENTS = {
+    **GEOMETRY_MODELS,
     "B": partial(CircleNetExperiment, decouple=True),
     "C": partial(CircleNetExperiment, refine=True),
     "D": partial(CircleNetExperiment, decouple=True, gated=True),
