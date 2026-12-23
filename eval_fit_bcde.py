@@ -77,7 +77,9 @@ def evaluate(args):
     positive = data.radius_codes.numpy() >= 0
     radii = RADII[data.radius_codes].numpy().astype(float)
     variants = BASE.copy()
-    if not args.base_only:
+    if args.c2_only:
+        variants["C2"] = "C2"
+    elif not args.base_only:
         variants.update({k: k for k in EXPERIMENTS if k not in GEOMETRY_MODELS})
         if args.geometry_runs:
             variants.update({k: k for k in GEOMETRY_MODELS})
@@ -158,4 +160,8 @@ if __name__ == "__main__":
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--base-only", action="store_true")
     selection.add_argument("--geometry-runs", type=Path, help="include C1, C2 and C3 from this directory")
-    evaluate(parser.parse_args())
+    selection.add_argument("--c2-only", type=Path, help="add only C2 to the six paper controls")
+    args = parser.parse_args()
+    if args.c2_only:
+        args.geometry_runs = args.c2_only
+    evaluate(args)

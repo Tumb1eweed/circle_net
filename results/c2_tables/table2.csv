@@ -1,0 +1,4 @@
+Metric,Normal-based,Clustering-based,Geometry-based,EC-NET,PIE-NET,C2
+precision,51.09,10.76,33.81,13.28,48.59,79.43
+recall,73.81,15.75,66.30,17.96,77.30,92.19
+f1,60.38,12.79,44.79,15.27,59.65,85.31
