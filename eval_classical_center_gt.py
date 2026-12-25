@@ -43,8 +43,9 @@ def load_model(path, device):
 
 
 @torch.inference_mode()
-def extract_cases(model, dataset, query, context, centers, batch_size, device):
-    cases = []
+def extract_cases(model, dataset, query, context, centers, batch_size, device,
+                  threshold=0.5, expected=None):
+    cases, masks_by_batch = [], []
     for start in range(0, len(dataset), batch_size):
         end = min(start + batch_size, len(dataset))
         q, c = query[start:end].to(device), context[start:end].to(device)
@@ -55,7 +56,7 @@ def extract_cases(model, dataset, query, context, centers, batch_size, device):
             logits, weights, normal = model(q, c)
             center, radius, _ = model.fit(q, logits, weights, normal)
         probability = logits.softmax(-1)[..., 1]
-        mask = probability >= 0.5
+        mask = probability >= threshold
         confidence = probability.square() * (0.05 + 0.95 * weights.sigmoid())
         if isinstance(model, CircleNetExperiment):
             hard_center, hard_radius, _ = model.solve_masked(
@@ -63,6 +64,7 @@ def extract_cases(model, dataset, query, context, centers, batch_size, device):
         else:
             hard_center, hard_radius = weighted_circle_fit(q, confidence * mask, normal, ridge=1e-4)
         xyz, masks = q.cpu().numpy(), mask.cpu().numpy()
+        masks_by_batch.append(masks)
         cc, rr = center.cpu().numpy(), radius.cpu().numpy()
         hc, hr = hard_center.cpu().numpy(), hard_radius.cpu().numpy()
         for j, index in enumerate(range(start, end)):
@@ -74,6 +76,15 @@ def extract_cases(model, dataset, query, context, centers, batch_size, device):
                           "projection": project(xyz[j, masks[j]]),
                           "soft": (cc[j], float(rr[j])),
                           "hard": (hc[j], float(hr[j])) if masks[j].sum() >= 10 else None})
+    if expected is not None:
+        masks = np.concatenate(masks_by_batch)
+        truth = dataset.labels.numpy() == 1
+        for noise, group in NATIVE_PLANE_10MM.items():
+            ix = np.asarray(dataset.ids) // 81 == group
+            pred, gt = masks[ix], truth[ix]
+            actual = dict(tp=int((pred & gt).sum()), fp=int((pred & ~gt).sum()), fn=int((~pred & gt).sum()))
+            if actual != expected[noise]:
+                raise ValueError(f"Table 2 boundary counts differ at {noise}%")
     return cases
 
 
@@ -151,6 +162,18 @@ def noisy_inputs(dataset, percent, seed):
     return dataset.query + sigma * q_noise, dataset.context + sigma * c_noise
 
 
+def boundary_threshold(args, checkpoint):
+    if not args.boundary_summary:
+        return 0.5
+    summary = json.loads(args.boundary_summary.read_text())
+    if not args.native_noise or summary["calibration_group"] != NATIVE_CALIBRATION_GROUP:
+        raise ValueError("Expected native noise and Table 2 validation group")
+    if checkpoint["sha256"] not in {hashlib.sha256(Path(p).read_bytes()).hexdigest()
+                                    for p in summary["models"]["ours"]}:
+        raise ValueError("Unknown Table 2 checkpoint")
+    return summary["calibration"]["Ours"][str(checkpoint["seed"])]["threshold"]
+
+
 def calibrate(args, device):
     groups = ({"val": (NATIVE_CALIBRATION_GROUP,)} if args.native_noise else BALANCED_GROUPS)
     dataset = CirclePatchesV2("val", h5_path=args.hdf5, groups=groups)
@@ -159,11 +182,13 @@ def calibrate(args, device):
     checkpoints = []
     for path in args.checkpoints:
         model, checkpoint = load_model(path, device)
+        checkpoint["boundary_threshold"] = boundary_threshold(args, checkpoint)
         checkpoints.append(checkpoint)
         for percent in ((1.0,) if args.native_noise else (0.0, 0.5, 1.0)):
             query, context = ((dataset.query, dataset.context) if args.native_noise else
                               noisy_inputs(dataset, percent, 907))
-            cases = extract_cases(model, dataset, query, context, centers, args.batch_size, device)
+            cases = extract_cases(model, dataset, query, context, centers, args.batch_size, device,
+                                  checkpoint["boundary_threshold"])
             for case in cases:
                 if case["projection"] is None:
                     for k in MULTIPLIERS:
@@ -204,6 +229,10 @@ def test(args, device):
     model, checkpoint = load_model(args.checkpoints[0], device)
     if checkpoint["sha256"] not in {c["sha256"] for c in calibration["checkpoints"]}:
         raise ValueError("Checkpoint does not match validation calibration")
+    threshold = boundary_threshold(args, checkpoint)
+    calibrated = next(c for c in calibration["checkpoints"] if c["sha256"] == checkpoint["sha256"])
+    if threshold != calibrated.get("boundary_threshold", 0.5):
+        raise ValueError("RANSAC calibration used a different boundary threshold")
     if calibration.get("native_noise", False) != args.native_noise:
         raise ValueError("RANSAC calibration must use the same noise protocol")
     scan_groups = (tuple(NATIVE_PLANE_10MM.values()) if args.native_noise else BALANCED_GROUPS["test"])
@@ -220,7 +249,8 @@ def test(args, device):
               "radius_targets": {str(i): float(RADII[int(code)])
                                  for i, code in zip(dataset.ids, dataset.radius_codes) if code >= 0},
               "protocol": {
-                  "inputs": "all classical methods share current model hard predicted boundary points (p>=0.5, minimum 10)",
+                  "boundary_threshold": threshold,
+                  "inputs": f"shared classical fit inputs (p>={threshold}, minimum 10)",
                   "soft": "current model learned soft mask and normal, scored on identical common patches",
                   "hard": "current model learned weights/normal restricted to same hard boundary points",
                   "noise": ("native plane_10mm scans; groups 9/10/11 = 0.1/0.5/1.0%; no added perturbation"
@@ -243,7 +273,13 @@ def test(args, device):
                           "metrics": result["common_metrics"]}), flush=True)
 
     if args.native_noise:
-        cases = extract_cases(model, dataset, dataset.query, dataset.context, centers, args.batch_size, device)
+        expected = None
+        if args.boundary_summary:
+            details = json.loads(args.boundary_summary.read_text())["details"]
+            expected = {p: details[f"{p:g}%"]["Ours"]["counts_by_seed"][str(checkpoint["seed"])]
+                        for p in NATIVE_PLANE_10MM}
+        cases = extract_cases(model, dataset, dataset.query, dataset.context, centers,
+                              args.batch_size, device, threshold, expected)
         for percent, group in NATIVE_PLANE_10MM.items():
             run(percent, None, [case for case in cases if case["id"] // 81 == group])
     else:
@@ -259,6 +295,7 @@ def main():
     parser.add_argument("--checkpoints", nargs="+", type=Path, required=True)
     parser.add_argument("--center-archive", type=Path, required=True)
     parser.add_argument("--hdf5", type=Path, default=Path(__file__).resolve().parent / "data/circle_data/data.hdf5")
+    parser.add_argument("--boundary-summary", type=Path, help="Table 2 summary with per-seed thresholds")
     parser.add_argument("--ransac-config", type=Path)
     parser.add_argument("--native-noise", action="store_true", help="evaluate the three original plane_10mm scans")
     parser.add_argument("--seeds", nargs="+", type=int, default=(101, 102, 103, 104, 105))

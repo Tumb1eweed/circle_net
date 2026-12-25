@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from eval_classical_center_gt import CLASSICAL, METHODS, METRICS, NATIVE_CALIBRATION_GROUP, NATIVE_PLANE_10MM, finite_fit, lift, lls, project, stats
+from eval_classical_center_gt import CLASSICAL, METRICS, NATIVE_CALIBRATION_GROUP, NATIVE_PLANE_10MM, finite_fit, lift, lls, project, stats
 from eval_native_boundary import counts, deep_scores
 from pie_boundary import PieBoundary
 from summarize_classical_center_gt import audit, summarize
@@ -17,7 +17,6 @@ from train_v2 import BALANCED_GROUPS, CirclePatchesV2, RADII
 
 
 PIE = 'PIE-NET stage 1 + PCA/LLS'
-ALL_METHODS = (*CLASSICAL, PIE, *METHODS[len(CLASSICAL):])
 TABLE_METHODS = (*CLASSICAL, PIE, 'Attention+Center-soft')
 
 
@@ -59,12 +58,12 @@ def update_run(run, data, probability, thresholds, boundary, seed):
             fit = lift(lls(points), origin, axes)
             if finite_fit(fit):
                 pie_fits[patch] = {'center': fit[0].tolist(), 'radius': float(fit[1])}
-        common = sorted(set.intersection(*(set(v) for v in fits.values())), key=int)
+        common = sorted(set.intersection(*(set(fits[m]) for m in TABLE_METHODS)), key=int)
         if not common:
             raise ValueError(f'No jointly fitted circles at seed {seed}, noise {percent}%')
         condition.update({'common_ids': [int(i) for i in common], 'common_valid_patches': len(common),
-                          'common_metrics': {method: stats(values, targets, common)
-                                             for method, values in fits.items()}})
+                          'common_metrics': {method: stats(fits[method], targets, common)
+                                             for method in TABLE_METHODS}})
         condition['coverage'][PIE] = len(pie_fits)
         condition['method_valid_metrics'][PIE] = stats(pie_fits, targets, sorted(pie_fits, key=int))
         shared = sorted(set(pie_fits) & set(fits['Attention+Center-soft']), key=int)
@@ -110,13 +109,13 @@ def main():
     if set(runs) != set(pies):
         raise ValueError('Missing saved fits for one or more PIE-NET seeds')
     values = list(runs.values())
-    checks = audit(values, ALL_METHODS)
-    rows = summarize(values, ALL_METHODS)
+    checks = audit(values, TABLE_METHODS)
+    rows = summarize(values, TABLE_METHODS)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir/'summary.json').write_text(json.dumps({
         'fit_runs': [str(p.resolve()) for p in args.fit_runs],
         'boundary_summary': str(args.boundary_summary.resolve()), 'pie_checkpoints': checkpoints,
-        'protocol': values[0]['protocol'], 'center_ground_truth': values[0]['center_ground_truth'],
+        'protocol_by_seed': {seed: run['protocol'] for seed, run in runs.items()}, 'center_ground_truth': values[0]['center_ground_truth'],
         'scoring': 'mean per seed on the intersection of successful fits, then mean across paired seeds',
         'split': 'group 9 was monitored during Ours training; groups 10/11 were held out',
         'audit_checks': checks, 'rows': rows, 'runs': runs}, indent=2)+'\n')
