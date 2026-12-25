@@ -39,7 +39,7 @@ def checkpoint(path, name, seed, meta, device):
 
 
 @torch.inference_mode()
-def predict(model, data, device):
+def predict(model, data, device, threshold=None):
     parts = []
     for idx in torch.arange(len(data)).split(8):
         q, context = data.query[idx].to(device), data.context[idx].to(device)
@@ -48,10 +48,11 @@ def predict(model, data, device):
             logits, w, n, features = model(q, context, return_features=True)
         else:
             logits, w, n = model(q, context)
-        mask = logits.argmax(-1) == 1
+        probability = logits.softmax(-1)[..., 1]
+        mask = logits.argmax(-1) == 1 if threshold is None else probability >= threshold
         multiplier = 1 if isinstance(model, CircleNetUniform) else 0.05 + 0.95 * w.sigmoid()
         results = [mask]
-        for weight in (mask.float(), logits.softmax(-1)[..., 1].square()):
+        for weight in (mask.float(), probability.square()):
             if experiment:
                 c, r, _ = model.solve_masked(q, weight, w, n, features)
             else:
@@ -76,6 +77,13 @@ def evaluate(args):
     labels = data.labels.numpy() == 1
     positive = data.radius_codes.numpy() >= 0
     radii = RADII[data.radius_codes].numpy().astype(float)
+    calibration = {}
+    if args.calibrated:
+        from eval_table4_calibrated import NAMES, OUT, REFERENCE
+        with (OUT / "per_seed.csv").open() as f:
+            calibration = {(r["variant"], int(r["seed"]), r["scope"]): r for r in csv.DictReader(f)}
+        with (REFERENCE / "checkpoints.csv").open() as f:
+            hashes = {(r["variant"], int(r["seed"])): r["sha256"] for r in csv.DictReader(f)}
     variants = BASE.copy()
     decoupling = args.c4_runs or args.swap_only
     if decoupling:
@@ -115,7 +123,12 @@ def evaluate(args):
                 swapped = MODELS["C4" if variant == "C2_swap" else "C2"]()
                 swapped.load_state_dict(model.state_dict())
                 model = swapped.to(device).eval()
-            pred[variant] = predict(model, data, device)
+            threshold = None
+            if args.calibrated:
+                if hashlib.sha256(path.read_bytes()).hexdigest() != hashes[variant, seed]:
+                    raise ValueError(f"Checkpoint differs from Table 4: {path}")
+                threshold = float(calibration[NAMES[variant], seed, "all"]["threshold"])
+            pred[variant] = predict(model, data, device, threshold)
             manifest.append(dict(variant=variant, seed=seed, parameters=sum(x.numel() for x in model.parameters()),
                                  sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
         success = {k: positive & (m.sum(1) >= 10) & np.isfinite(c).all(1) & np.isfinite(r) & (r > 0)
@@ -129,6 +142,10 @@ def evaluate(args):
             for variant, (m, ch, rh, cs, rs) in pred.items():
                 tp = int((m[chosen] & labels[chosen]).sum())
                 n_pred, n_gt = int(m[chosen].sum()), int(labels[chosen].sum())
+                if args.calibrated:
+                    ref = calibration[NAMES[variant], seed, scope]
+                    if (tp, n_pred-tp, n_gt-tp) != tuple(int(ref[k]) for k in ("tp", "fp", "fn")):
+                        raise ValueError(f"Table 4 mask counts differ for {variant} {seed} {scope}")
                 if args.geometry_runs:
                     for subset, eligible in (("all", positive), ("shared", common), ("excluded", positive & ~common)):
                         index = chosen & eligible
@@ -189,7 +206,10 @@ if __name__ == "__main__":
     selection.add_argument("--swap-only", action="store_true", help="evaluate C2 with and without solver swap")
     parser.add_argument("--table5", action="store_true", help="include six paper controls in C4 comparison")
     parser.add_argument("--c2-runs", type=Path, default=ROOT / "log/fit_c123")
+    parser.add_argument("--calibrated", action="store_true", help="freeze Table 4 thresholds for --c2-only")
     args = parser.parse_args()
+    if args.calibrated and not args.c2_only:
+        parser.error("--calibrated requires --c2-only")
     if args.c4_runs or args.swap_only:
         args.geometry_runs = args.c2_runs
     if args.c2_only:
